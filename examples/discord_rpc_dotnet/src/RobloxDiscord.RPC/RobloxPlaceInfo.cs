@@ -3,8 +3,19 @@ using System.Text.Json;
 
 namespace DiscordRpc;
 
-internal sealed record PlaceInfo(string Name, string? ImageUrl)
+/// <summary>
+/// The place the card names. A published place also carries its game's ids, its icon, and
+/// whether the game is public (which allows a "Play on Roblox" button).
+/// </summary>
+internal sealed record PlaceInfo(
+    string Name,
+    string? ImageUrl,
+    long UniverseId = 0,
+    long RootPlaceId = 0,
+    bool IsPublic = false)
 {
+    public bool IsPublished => UniverseId > 0;
+
     /// <summary>
     /// A place that has no id yet, named after its DataModel: a local file shows its file name
     /// ("PartRain"), and a new place Studio still calls "Place1" shows as unsaved.
@@ -26,8 +37,14 @@ internal sealed record PlaceInfo(string Name, string? ImageUrl)
     }
 }
 
+/// <summary>How many people are in the game right now and have ever visited it.</summary>
+internal sealed record GameStats(long Playing, long Visits);
+
 internal static class RobloxPlaceInfo
 {
+    /// <summary>Pages of a creator's public games read before giving up on finding one.</summary>
+    private const int PublicGamePages = 6;
+
     private static readonly HttpClient Http = CreateClient();
     private static readonly ConcurrentDictionary<long, PlaceInfo> Cache = new();
 
@@ -42,10 +59,17 @@ internal static class RobloxPlaceInfo
             var universeId = await GetUniverseIdAsync(placeId).ConfigureAwait(false);
             if (universeId <= 0) return null;
 
-            var name = await GetGameNameAsync(universeId).ConfigureAwait(false) ?? $"Place {placeId}";
-            var thumbnail = await GetThumbnailAsync(universeId).ConfigureAwait(false);
+            using var game = await GetJsonAsync($"https://games.roblox.com/v1/games?universeIds={universeId}")
+                .ConfigureAwait(false);
+            if (!FirstDataItem(game, out var item)) return null;
 
-            var info = new PlaceInfo(name, thumbnail);
+            var name = Str(item, "name") ?? $"Place {placeId}";
+            var rootPlaceId = Long(item, "rootPlaceId");
+            var thumbnail = await GetThumbnailAsync(universeId).ConfigureAwait(false);
+            var isPublic = item.TryGetProperty("creator", out var creator)
+                && await IsPublicAsync(universeId, Str(creator, "type"), Long(creator, "id")).ConfigureAwait(false);
+
+            var info = new PlaceInfo(name, thumbnail, universeId, rootPlaceId > 0 ? rootPlaceId : placeId, isPublic);
             Cache[placeId] = info;
             return info;
         }
@@ -56,43 +80,93 @@ internal static class RobloxPlaceInfo
         }
     }
 
-    private static async Task<long> GetUniverseIdAsync(long placeId)
+    /// <summary>Live numbers for a published game; null when Roblox did not answer.</summary>
+    public static async Task<GameStats?> FetchStatsAsync(long universeId)
     {
-        await using var stream = await Http
-            .GetStreamAsync($"https://apis.roblox.com/universes/v1/places/{placeId}/universe")
-            .ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream).ConfigureAwait(false);
-
-        return doc.RootElement.TryGetProperty("universeId", out var id) && id.TryGetInt64(out var value)
-            ? value
-            : 0;
+        try
+        {
+            using var game = await GetJsonAsync($"https://games.roblox.com/v1/games?universeIds={universeId}")
+                .ConfigureAwait(false);
+            return FirstDataItem(game, out var item)
+                ? new GameStats(Long(item, "playing"), Long(item, "visits"))
+                : null;
+        }
+        catch (Exception ex)
+        {
+            DiscordRpc.Logger.Warn($"Failed to read the game's player count: {ex.Message}");
+            return null;
+        }
     }
 
-    private static async Task<string?> GetGameNameAsync(long universeId)
+    /// <summary>
+    /// A game is public when its creator's public game list holds it. Asked without a login,
+    /// Roblox lists only public games, so membership is the answer.
+    /// </summary>
+    private static async Task<bool> IsPublicAsync(long universeId, string? creatorType, long creatorId)
     {
-        await using var stream = await Http
-            .GetStreamAsync($"https://games.roblox.com/v1/games?universeIds={universeId}")
-            .ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream).ConfigureAwait(false);
+        if (creatorId <= 0) return false;
 
-        return FirstDataItem(doc, out var item) && item.TryGetProperty("name", out var name)
-            ? name.GetString()
-            : null;
+        var list = creatorType == "Group"
+            ? $"https://games.roblox.com/v2/groups/{creatorId}/gamesV2?accessFilter=Public&limit=100"
+            : $"https://games.roblox.com/v2/users/{creatorId}/games?accessFilter=Public&limit=50";
+
+        string? cursor = null;
+        for (var page = 0; page < PublicGamePages; page++)
+        {
+            using var doc = await GetJsonAsync(cursor is null ? list : $"{list}&cursor={Uri.EscapeDataString(cursor)}")
+                .ConfigureAwait(false);
+
+            if (doc.RootElement.TryGetProperty("data", out var games) && games.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var game in games.EnumerateArray())
+                {
+                    if (Long(game, "id") == universeId) return true;
+                }
+            }
+
+            cursor = Str(doc.RootElement, "nextPageCursor");
+            if (string.IsNullOrEmpty(cursor)) return false;
+        }
+
+        return false;
+    }
+
+    private static async Task<long> GetUniverseIdAsync(long placeId)
+    {
+        using var doc = await GetJsonAsync($"https://apis.roblox.com/universes/v1/places/{placeId}/universe")
+            .ConfigureAwait(false);
+        return Long(doc.RootElement, "universeId");
     }
 
     private static async Task<string?> GetThumbnailAsync(long universeId)
     {
-        await using var stream = await Http
-            .GetStreamAsync(
+        using var doc = await GetJsonAsync(
                 $"https://thumbnails.roblox.com/v1/games/icons?universeIds={universeId}" +
                 "&returnPolicy=PlaceHolder&size=512x512&format=Png&isCircular=false")
             .ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream).ConfigureAwait(false);
 
-        return FirstDataItem(doc, out var item) && item.TryGetProperty("imageUrl", out var url)
-            ? url.GetString()
-            : null;
+        return FirstDataItem(doc, out var item) ? Str(item, "imageUrl") : null;
     }
+
+    private static async Task<JsonDocument> GetJsonAsync(string url)
+    {
+        await using var stream = await Http.GetStreamAsync(url).ConfigureAwait(false);
+        return await JsonDocument.ParseAsync(stream).ConfigureAwait(false);
+    }
+
+    private static string? Str(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object
+        && element.TryGetProperty(name, out var value)
+        && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    private static long Long(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object
+        && element.TryGetProperty(name, out var value)
+        && value.TryGetInt64(out var number)
+            ? number
+            : 0;
 
     private static bool FirstDataItem(JsonDocument doc, out JsonElement item)
     {

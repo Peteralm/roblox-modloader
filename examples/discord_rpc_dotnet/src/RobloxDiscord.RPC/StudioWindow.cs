@@ -4,7 +4,8 @@ using System.Text;
 namespace DiscordRpc;
 
 /// <summary>
-/// Reads the place name from this Studio's main window title. A local file's DataModel keeps
+/// Reads the place name from this Studio's main window title, and how long the user has been
+/// away from the keyboard and mouse. A local file's DataModel keeps
 /// the generic name "Place1", but Studio titles the window after the file:
 /// <c>C:\Games\PartRain.rbxl - Roblox Studio</c>.
 /// </summary>
@@ -54,6 +55,26 @@ internal static class StudioWindow
     /// Reads the title Windows stores for the window. GetWindowText would ask the window's own
     /// thread, and that is Studio's UI thread, which may be busy or waiting on this mod.
     /// </summary>
+    /// <summary>
+    /// Time since the last key press or mouse move anywhere on this machine, the same signal
+    /// Discord uses to mark someone idle. Zero when Windows cannot tell, which never calls idle.
+    /// </summary>
+    public static TimeSpan TimeSinceLastInput()
+    {
+        try
+        {
+            var info = new LastInputInfo { Size = (uint)Marshal.SizeOf<LastInputInfo>() };
+            if (!GetLastInputInfo(ref info)) return TimeSpan.Zero;
+
+            var elapsed = unchecked((uint)Environment.TickCount - info.Time);
+            return TimeSpan.FromMilliseconds(elapsed);
+        }
+        catch
+        {
+            return TimeSpan.Zero;
+        }
+    }
+
     private static string Title(IntPtr hwnd)
     {
         var buffer = new StringBuilder(512);
@@ -68,6 +89,16 @@ internal static class StudioWindow
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInputInfo
+    {
+        public uint Size;
+        public uint Time;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LastInputInfo info);
 
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr hwnd);

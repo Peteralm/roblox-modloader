@@ -7,7 +7,7 @@ namespace DiscordRpc;
 
 [Mod(
     "discord-rpc-dotnet",
-    "1.1.0",
+    "1.2.0",
     Author = "Revolution",
     Description = "Discord Rich Presence for Roblox Studio")]
 public sealed class DiscordRpc : ModBase, IDataModelAware
@@ -28,7 +28,6 @@ public sealed class DiscordRpc : ModBase, IDataModelAware
     // pressed instead of waiting for the play DataModels to learn their own id.
     private DataModel? _edit;
     private PlaceInfo? _place;
-    private DateTime _editSince = DateTime.UtcNow;
     private CancellationTokenSource? _lookup;
     private DateTime _startPageSince = DateTime.UtcNow;
 
@@ -52,12 +51,42 @@ public sealed class DiscordRpc : ModBase, IDataModelAware
     // Stop, while the edit DataModel stays open. That OnUnload must keep the connection.
     private bool _playJustStopped;
 
+    // What the open place is doing, read every EditPollEvery by a background loop: the script
+    // open in Studio, how long since the last key or mouse move, and the game's live numbers.
+    private RpcConfig _config = new();
+    private CancellationTokenSource? _editPoll;
+    private StudioActivity _editActivity = StudioActivity.Building;
+    private DateTime _editActivitySince = DateTime.UtcNow;
+    private string? _script;
+    private GameStats? _stats;
+    private bool _scriptUnavailable;
+
+    /// <summary>How often the open place is looked at for the script, focus and numbers.</summary>
+    private static readonly TimeSpan EditPollEvery = TimeSpan.FromSeconds(2);
+
+    /// <summary>How often the game's player count is fetched from Roblox.</summary>
+    private static readonly TimeSpan StatsEvery = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// Asks Studio which script tab is in front. StudioService is plugin-level, so a failure
+    /// comes back as a string starting "!error: " instead of an error and turns the feature off once.
+    /// </summary>
+    private const string ActiveScriptSource = """
+        local ok, result = pcall(function()
+            local script = game:GetService("StudioService").ActiveScript
+            return script and script.Name or ""
+        end)
+        if ok then return result end
+        return "!error: " .. tostring(result)
+        """;
+
     public static ILogger Logger { get; } = Log.CreateLogger("DiscordRPC");
 
     public override int OnLoad()
     {
         lock (_gate)
         {
+            LoadConfigLocked();
             _presence ??= new DiscordPresenceService();
             PublishLocked();
         }
@@ -77,6 +106,7 @@ public sealed class DiscordRpc : ModBase, IDataModelAware
             }
 
             _lookup?.Cancel();
+            _editPoll?.Cancel();
             _presence?.Dispose();
             _presence = null;
         }
@@ -93,9 +123,12 @@ public sealed class DiscordRpc : ModBase, IDataModelAware
             if (dataModelType == DataModelType.Edit)
             {
                 _edit = game;
-                _editSince = DateTime.UtcNow;
                 _place = null;
+                _script = null;
+                _stats = null;
+                SetEditActivityLocked(StudioActivity.Building, force: true);
                 StartLookupLocked(game);
+                StartEditPollLocked();
             }
             else
             {
@@ -121,6 +154,7 @@ public sealed class DiscordRpc : ModBase, IDataModelAware
             {
                 _lookup?.Cancel();
                 _playWatch?.Cancel();
+                _editPoll?.Cancel();
                 _edit = null;
                 _place = null;
                 _playing = false;
@@ -150,12 +184,135 @@ public sealed class DiscordRpc : ModBase, IDataModelAware
     {
         if (_presence is null) return;
 
+        var stats = _config.ShowPlayerCount ? _stats : null;
+        var button = _config.ShowGameButton;
+
         if (_playing)
-            _presence.Show(StudioActivity.Playtesting, _place, _playSince);
+            _presence.Show(new Card(StudioActivity.Playtesting, _place, _playSince, null, stats, button));
         else if (_edit is not null)
-            _presence.Show(StudioActivity.Editing, _place, _editSince);
+            _presence.Show(new Card(_editActivity, _place, _editActivitySince,
+                _config.ShowScriptName ? _script : null, stats, button));
         else
-            _presence.Show(StudioActivity.StartPage, null, _startPageSince);
+            _presence.Show(new Card(StudioActivity.StartPage, null, _startPageSince));
+    }
+
+    private void LoadConfigLocked()
+    {
+        var context = ModContext.ForType(typeof(DiscordRpc));
+        if (context is null) return;
+
+        _config = context.LoadConfig<RpcConfig>();
+        // Writes the file with every option, so the defaults are there to edit.
+        context.SaveConfig(_config);
+    }
+
+    /// <summary>Changes what the open place is doing; the timer restarts only on a change.</summary>
+    private void SetEditActivityLocked(StudioActivity activity, bool force = false)
+    {
+        if (!force && activity == _editActivity) return;
+
+        _editActivity = activity;
+        _editActivitySince = DateTime.UtcNow;
+    }
+
+    private void StartEditPollLocked()
+    {
+        _editPoll?.Cancel();
+        var poll = new CancellationTokenSource();
+        _editPoll = poll;
+
+        Task.Run(() => PollEditAsync(poll.Token));
+    }
+
+    /// <summary>
+    /// Every <see cref="EditPollEvery"/>: which script is open (Building when none, Scripting
+    /// when one is), whether nobody has touched the keyboard or mouse long enough to call it Idle, and every
+    /// <see cref="StatsEvery"/> how many people play the game.
+    /// </summary>
+    private async Task PollEditAsync(CancellationToken cancel)
+    {
+        var nextStats = DateTime.UtcNow;
+
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(EditPollEvery, cancel).ConfigureAwait(false);
+
+                bool playing;
+                PlaceInfo? place;
+                lock (_gate)
+                {
+                    playing = _playing;
+                    place = _place;
+                }
+
+                var script = playing ? null : await ReadActiveScriptAsync(cancel).ConfigureAwait(false);
+                var away = StudioWindow.TimeSinceLastInput();
+
+                GameStats? stats = null;
+                if (_config.ShowPlayerCount && place is { IsPublished: true } && DateTime.UtcNow >= nextStats)
+                {
+                    nextStats = DateTime.UtcNow + StatsEvery;
+                    stats = await RobloxPlaceInfo.FetchStatsAsync(place.UniverseId).ConfigureAwait(false);
+                }
+
+                lock (_gate)
+                {
+                    if (cancel.IsCancellationRequested) return;
+
+                    if (stats is not null) _stats = stats;
+                    if (!_playing) _script = script;
+
+                    var idleAfter = TimeSpan.FromMinutes(Math.Max(0, _config.IdleAfterMinutes));
+                    var idle = idleAfter > TimeSpan.Zero && !_playing && away >= idleAfter;
+
+                    SetEditActivityLocked(idle
+                        ? StudioActivity.Idle
+                        : string.IsNullOrEmpty(_script) ? StudioActivity.Building : StudioActivity.Scripting);
+                    PublishLocked();
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The place closed.
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"Stopped following the open place: {ex.Message}");
+        }
+    }
+
+    /// <summary>The name of the script tab in front, "" for none, null when it cannot be read.</summary>
+    private async Task<string?> ReadActiveScriptAsync(CancellationToken cancel)
+    {
+        if (_scriptUnavailable) return null;
+
+        try
+        {
+            var reply = LuauScriptManager.EvaluateAsync(DataModelType.Edit, ActiveScriptSource, "DiscordRpc.ActiveScript");
+            _ = reply.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+
+            var first = await Task.WhenAny(reply, Task.Delay(PlayCheckTimeout, cancel)).ConfigureAwait(false);
+            if (first != reply || !reply.IsCompletedSuccessfully) return null;
+
+            var name = reply.Result.AsString() ?? "";
+            if (name.StartsWith("!error: ", StringComparison.Ordinal))
+            {
+                _scriptUnavailable = true;
+                Logger.Warn($"Cannot read the open script, so the card will not name it: {name["!error: ".Length..]}");
+                return null;
+            }
+
+            return name;
+        }
+        catch (Exception ex)
+        {
+            _scriptUnavailable = true;
+            Logger.Warn($"Cannot read the open script, so the card will not name it: {ex.Message}");
+            return null;
+        }
     }
 
     private void WatchPlaytestLocked(DataModelType playType)
