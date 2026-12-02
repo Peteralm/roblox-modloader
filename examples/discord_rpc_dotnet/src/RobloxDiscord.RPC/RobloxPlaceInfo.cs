@@ -3,7 +3,28 @@ using System.Text.Json;
 
 namespace DiscordRpc;
 
-internal sealed record PlaceInfo(string Name, string? ThumbnailUrl);
+internal sealed record PlaceInfo(string Name, string? ImageUrl)
+{
+    /// <summary>
+    /// A place that has no id yet, named after its DataModel: a local file shows its file name
+    /// ("PartRain"), and a new place Studio still calls "Place1" shows as unsaved.
+    /// </summary>
+    public static PlaceInfo Local(string? dataModelName)
+    {
+        var name = (dataModelName ?? "").Trim();
+        foreach (var extension in new[] { ".rbxlx", ".rbxl" })
+        {
+            if (name.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+                name = name[..^extension.Length];
+        }
+
+        var unsaved = name.Length == 0
+            || name.Equals("Game", StringComparison.OrdinalIgnoreCase)
+            || (name.StartsWith("Place", StringComparison.Ordinal) && name[5..].All(char.IsDigit));
+
+        return new PlaceInfo(unsaved ? "An unsaved place" : name, null);
+    }
+}
 
 internal static class RobloxPlaceInfo
 {
@@ -21,7 +42,7 @@ internal static class RobloxPlaceInfo
             var universeId = await GetUniverseIdAsync(placeId).ConfigureAwait(false);
             if (universeId <= 0) return null;
 
-            var name = await GetGameNameAsync(universeId).ConfigureAwait(false) ?? "an untitled place";
+            var name = await GetGameNameAsync(universeId).ConfigureAwait(false) ?? $"Place {placeId}";
             var thumbnail = await GetThumbnailAsync(universeId).ConfigureAwait(false);
 
             var info = new PlaceInfo(name, thumbnail);
